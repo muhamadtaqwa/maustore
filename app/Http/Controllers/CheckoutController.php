@@ -8,6 +8,7 @@ use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Services\DuitkuService;
+use App\Services\StockContentService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -66,28 +67,35 @@ class CheckoutController extends Controller
         ]);
 
         $product = Product::findOrFail($validated['product_id']);
-        $variant = ProductVariant::findOrFail($validated['variant_id']);
+        $variantCheck = ProductVariant::findOrFail($validated['variant_id']);
 
-        if ($variant->product_id !== $product->id) {
+        if ($variantCheck->product_id !== $product->id) {
             abort(400, 'Varian tidak cocok dengan produk');
         }
 
-        if ($variant->stock <= 0) {
-            return back()->withErrors(['variant_id' => 'Stok varian habis.']);
-        }
+        // Bikin Order dengan metode QRIS Statis secara atomik
+        $order = DB::transaction(function () use ($validated, $product) {
+            $variant = ProductVariant::query()
+                ->where('id', $validated['variant_id'])
+                ->lockForUpdate()
+                ->firstOrFail();
 
-        // Bikin Order dengan metode QRIS Statis
-        $order = DB::transaction(function () use ($validated, $product, $variant) {
+            if ($variant->stock <= 0) {
+                return null;
+            }
+
             $customer = Customer::firstOrCreate(
                 ['phone' => $validated['phone']],
                 ['email' => null]
             );
 
-            // Generate kode unik (100 - 999) agar mutasi mudah dicek
+            // Generate kode unik (100 - 999) dan hindari bentrok dengan order pending lain
             $useUniqueCode = config('qris.enable_unique_code', true);
-            $uniqueCode = $useUniqueCode ? rand(100, 999) : 0;
+            $uniqueCode = $useUniqueCode ? $this->generateUniqueCode((float) $variant->price) : 0;
             $totalAmount = (float) $variant->price + $uniqueCode;
             $expiryMinutes = config('qris.expiry_minutes', 60);
+
+            $deliveryContent = StockContentService::consumeFromVariant($variant, 1);
 
             $order = Order::create([
                 'invoice_number' => $this->generateInvoiceNumber(),
@@ -105,16 +113,18 @@ class CheckoutController extends Controller
                 'product_variant_id' => $variant->id,
                 'product_name' => $product->name,
                 'variant_name' => $variant->name,
-                'delivery_content' => $variant->delivery_content,   // ← snapshot
+                'delivery_content' => $deliveryContent,
                 'price' => $variant->price,
                 'quantity' => 1,
                 'subtotal' => $variant->price,
             ]);
 
-            $variant->decrement('stock');
-
             return $order;
         });
+
+        if (!$order) {
+            return back()->withErrors(['variant_id' => 'Stok varian habis.']);
+        }
 
         Log::info('Order QRIS Statis dibuat', [
             'invoice' => $order->invoice_number,
@@ -261,6 +271,28 @@ class CheckoutController extends Controller
 
         return redirect()->route('checkout.payment', ['invoice' => $invoice])
             ->with('success', 'Bukti pembayaran berhasil diupload! Admin akan segera memverifikasi pesanan Anda.');
+    }
+
+    private function generateUniqueCode(float $basePrice): int
+    {
+        $usedTotals = Order::query()
+            ->where('status', 'pending')
+            ->where(function ($q) {
+                $q->whereNull('expired_at')->orWhere('expired_at', '>', now());
+            })
+            ->pluck('total_amount')
+            ->map(fn ($v) => (int) round((float) $v))
+            ->flip();
+
+        $baseInt = (int) round($basePrice);
+        for ($i = 0; $i < 50; $i++) {
+            $code = random_int(100, 999);
+            if (!$usedTotals->has($baseInt + $code)) {
+                return $code;
+            }
+        }
+
+        return random_int(100, 999);
     }
 
     private function generateInvoiceNumber(): string

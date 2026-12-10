@@ -3,7 +3,10 @@
 namespace App\Console\Commands;
 
 use App\Models\Order;
+use App\Models\ProductVariant;
+use App\Services\StockContentService;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class ExpireOrders extends Command
@@ -29,18 +32,34 @@ class ExpireOrders extends Command
         $count = 0;
 
         foreach ($expired as $order) {
-            // Restore stock
-            foreach ($order->items as $item) {
-                if ($item->product_variant_id) {
-                    \App\Models\ProductVariant::where('id', $item->product_variant_id)
-                        ->increment('stock', $item->quantity);
+            DB::transaction(function () use ($order) {
+                $lockedOrder = Order::where('id', $order->id)->lockForUpdate()->first();
+                if (!$lockedOrder || $lockedOrder->status !== 'pending') {
+                    return;
                 }
-            }
 
-            $order->update([
-                'status' => 'expired',
-                'notes' => ($order->notes ? $order->notes . ' | ' : '') . 'Auto-expired at ' . now()->format('Y-m-d H:i:s'),
-            ]);
+                // Restore stock & delivery_content unit
+                foreach ($order->items as $item) {
+                    if ($item->product_variant_id) {
+                        $variant = ProductVariant::query()
+                            ->where('id', $item->product_variant_id)
+                            ->lockForUpdate()
+                            ->first();
+                        if ($variant) {
+                            StockContentService::restoreToVariant(
+                                $variant,
+                                $item->delivery_content,
+                                (int) $item->quantity
+                            );
+                        }
+                    }
+                }
+
+                $lockedOrder->update([
+                    'status' => 'expired',
+                    'notes' => ($lockedOrder->notes ? $lockedOrder->notes . ' | ' : '') . 'Auto-expired at ' . now()->format('Y-m-d H:i:s'),
+                ]);
+            });
 
             $count++;
 

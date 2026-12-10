@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Services\StockContentService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -102,7 +103,7 @@ class BotSyncController extends Controller
                 ], 409);
             }
 
-            $variant->decrement('stock', $validated['qty']);
+            $consumed = StockContentService::consumeFromVariant($variant, (int) $validated['qty']);
 
             Log::info('Bot sync: stock deducted', [
                 'variant_id' => $variant->id,
@@ -115,6 +116,7 @@ class BotSyncController extends Controller
                 'ok' => true,
                 'variant_id' => $variant->id,
                 'stock' => (int) $variant->fresh()->stock,
+                'consumed' => $consumed,
             ]);
         });
     }
@@ -132,6 +134,8 @@ class BotSyncController extends Controller
             'variant_id' => 'required|integer|exists:product_variants,id',
             'qty' => 'required|integer|min:1|max:100',
             'reason' => 'nullable|string|max:100',
+            'items' => 'nullable|array',
+            'items.*' => 'string',
         ]);
 
         return DB::transaction(function () use ($validated) {
@@ -140,7 +144,16 @@ class BotSyncController extends Controller
                 ->lockForUpdate()
                 ->firstOrFail();
 
-            $variant->increment('stock', $validated['qty']);
+            $restoredContent = null;
+            if (!empty($validated['items'])) {
+                $items = array_values(array_filter(array_map('strval', $validated['items']), fn ($s) => trim($s) !== ''));
+                if (count($items) > 0) {
+                    $hasNewline = collect($items)->contains(fn (string $s): bool => str_contains(str_replace("\r\n", "\n", $s), "\n"));
+                    $restoredContent = $hasNewline ? implode("\n===\n", $items) : implode("\n", $items);
+                }
+            }
+
+            StockContentService::restoreToVariant($variant, $restoredContent, (int) $validated['qty']);
 
             Log::info('Bot sync: stock restored', [
                 'variant_id' => $variant->id,
