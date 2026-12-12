@@ -148,8 +148,9 @@ class BotSyncController extends Controller
             if (!empty($validated['items'])) {
                 $items = array_values(array_filter(array_map('strval', $validated['items']), fn ($s) => trim($s) !== ''));
                 if (count($items) > 0) {
-                    $hasNewline = collect($items)->contains(fn (string $s): bool => str_contains(str_replace("\r\n", "\n", $s), "\n"));
-                    $restoredContent = $hasNewline ? implode("\n===\n", $items) : implode("\n", $items);
+                    $restoredContent = count($items) === 1
+                        ? $items[0]
+                        : implode("\n===\n", $items);
                 }
             }
 

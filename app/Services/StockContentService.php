@@ -9,6 +9,10 @@ class StockContentService
     /**
      * Pecah delivery_content menjadi daftar unit stok serta mode pemisahannya.
      *
+     * Aturan:
+     * - Jika ada baris pemisah "===" -> dipecah menjadi beberapa blok (1 blok = 1 unit stok).
+     * - Jika TIDAK ada "===" -> seluruh teks dianggap 1 unit utuh (aman untuk kartu akun multi-baris & link).
+     *
      * @return array{blocks: list<string>, mode: string}
      */
     public static function parseBlocks(?string $content, string $deliveryType = 'account'): array
@@ -49,20 +53,7 @@ class StockContentService
             return ['blocks' => $blocks, 'mode' => 'delimiter'];
         }
 
-        if (strtolower($deliveryType) === 'link') {
-            return ['blocks' => [$normalized], 'mode' => 'single'];
-        }
-
-        $lines = array_values(array_filter(
-            array_map('trim', $rawLines),
-            fn (string $line): bool => $line !== ''
-        ));
-
-        if (count($lines) <= 1) {
-            return ['blocks' => [$normalized], 'mode' => 'single'];
-        }
-
-        return ['blocks' => $lines, 'mode' => 'lines'];
+        return ['blocks' => [$normalized], 'mode' => 'single'];
     }
 
     /**
@@ -84,22 +75,21 @@ class StockContentService
             return '';
         }
 
-        // Hanya 1 konten/link bersama: jangan hapus kontennya, cukup kurangi angka stok
-        if (count($blocks) === 1) {
+        // Mode single (tanpa ===): seluruh isi adalah 1 template utuh -> tidak dihapus dari varian
+        if ($mode !== 'delimiter') {
             $variant->update(['stock' => $newStock]);
             return $blocks[0];
         }
 
-        // Ambil unit paling atas (FIFO)
+        // Mode delimiter (===): ambil unit paling atas (FIFO) dan perbarui sisa blok
         $takeCount = min($qty, count($blocks));
         $taken = array_splice($blocks, 0, $takeCount);
 
-        // Jika masih ada sisa stok padahal baris habis (mis. stok > jumlah baris), pakai item terakhir untuk sisa
         while (count($taken) < $qty) {
             $taken[] = $taken[count($taken) - 1];
         }
 
-        $newContent = self::serializeBlocks($blocks, $mode);
+        $newContent = self::serializeDelimiterBlocks($blocks);
 
         $variant->update([
             'stock' => $newStock,
@@ -133,12 +123,8 @@ class StockContentService
 
         $currentRaw = trim(str_replace("\r\n", "\n", (string) $variant->delivery_content));
         if ($currentRaw === '') {
-            $mode = (count($restoredBlocks) === 1 && str_contains($restoredBlocks[0], "\n"))
-                ? 'delimiter'
-                : ($restoredParsed['mode'] === 'delimiter' ? 'delimiter' : 'lines');
-
             $variant->update([
-                'delivery_content' => self::serializeBlocks($restoredBlocks, $mode),
+                'delivery_content' => self::serializeDelimiterBlocks($restoredBlocks),
             ]);
             return;
         }
@@ -146,38 +132,34 @@ class StockContentService
         $currentParsed = self::parseBlocks($currentRaw, (string) $variant->delivery_type);
         $currentBlocks = $currentParsed['blocks'];
 
-        // Konten bersama (shared): jangan duplikasi jika sudah sama persis
-        if (count($currentBlocks) === 1 && count($restoredBlocks) === 1 && $currentBlocks[0] === $restoredBlocks[0]) {
+        // Template bersama (tanpa ===): jangan duplikasi jika isinya masih sama
+        if ($currentParsed['mode'] !== 'delimiter' && count($restoredBlocks) === 1 && $currentBlocks[0] === $restoredBlocks[0]) {
             return;
         }
 
-        $merged = array_merge($restoredBlocks, $currentBlocks);
-        $hasMultiLineBlock = collect($merged)->contains(fn (string $b): bool => str_contains($b, "\n"));
-        $mode = ($currentParsed['mode'] === 'delimiter' || $restoredParsed['mode'] === 'delimiter' || $hasMultiLineBlock)
-            ? 'delimiter'
-            : 'lines';
-
-        $variant->update([
-            'delivery_content' => self::serializeBlocks($merged, $mode),
-        ]);
+        // Hanya gabungkan kembali jika varian memang memakai mode delimiter (===)
+        if ($currentParsed['mode'] === 'delimiter' || $restoredParsed['mode'] === 'delimiter') {
+            $merged = array_merge($restoredBlocks, $currentBlocks);
+            $variant->update([
+                'delivery_content' => self::serializeDelimiterBlocks($merged),
+            ]);
+        }
     }
 
     /**
      * @param list<string> $blocks
      */
-    private static function serializeBlocks(array $blocks, string $mode): string
+    private static function serializeDelimiterBlocks(array $blocks): string
     {
         if (count($blocks) === 0) {
             return '';
         }
 
-        if ($mode === 'delimiter') {
-            if (count($blocks) === 1 && str_contains($blocks[0], "\n")) {
-                return $blocks[0] . "\n===";
-            }
-            return implode("\n===\n", $blocks);
+        if (count($blocks) === 1) {
+            // Pertahankan penanda === agar unit terakhir tetap diperlakukan sebagai 1 blok yang bisa habis
+            return $blocks[0] . "\n===";
         }
 
-        return implode("\n", $blocks);
+        return implode("\n===\n", $blocks);
     }
 }

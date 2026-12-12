@@ -2,9 +2,7 @@
 
 namespace Tests\Feature;
 
-use App\Models\Customer;
 use App\Models\Order;
-use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -14,7 +12,7 @@ class StockContentTest extends TestCase
 {
     use RefreshDatabase;
 
-    public function test_web_checkout_consumes_one_line_per_order_and_expire_restores_it(): void
+    public function test_delimiter_blocks_consume_one_per_order_and_expire_restores_them(): void
     {
         $product = Product::create([
             'name' => 'Netflix Private',
@@ -26,13 +24,13 @@ class StockContentTest extends TestCase
             'product_id' => $product->id,
             'name' => '1 Bulan',
             'price' => 30000,
-            'stock' => 3,
+            'stock' => 2,
             'delivery_type' => 'account',
-            'delivery_content' => "a1@mail.com:p1\na2@mail.com:p2\na3@mail.com:p3",
+            'delivery_content' => "Email: c1@mail.com\nPass: p1\n===\nEmail: c2@mail.com\nPass: p2",
             'is_active' => true,
         ]);
 
-        // Buyer 1 buys -> gets a1, remaining a2\na3
+        // Buyer 1 buys -> gets block 1, remaining block 2 with trailing ===
         $this->post('/checkout', [
             'product_id' => $product->id,
             'variant_id' => $variant->id,
@@ -40,13 +38,13 @@ class StockContentTest extends TestCase
         ])->assertRedirect();
 
         $variant->refresh();
-        $this->assertSame(2, $variant->stock);
-        $this->assertSame("a2@mail.com:p2\na3@mail.com:p3", $variant->delivery_content);
+        $this->assertSame(1, $variant->stock);
+        $this->assertSame("Email: c2@mail.com\nPass: p2\n===", $variant->delivery_content);
 
         $order1 = Order::latest('id')->first();
-        $this->assertSame('a1@mail.com:p1', $order1->items()->first()->delivery_content);
+        $this->assertSame("Email: c1@mail.com\nPass: p1", $order1->items()->first()->delivery_content);
 
-        // Buyer 2 buys -> gets a2, remaining a3
+        // Buyer 2 buys -> gets block 2, remaining becomes empty
         $this->post('/checkout', [
             'product_id' => $product->id,
             'variant_id' => $variant->id,
@@ -54,36 +52,38 @@ class StockContentTest extends TestCase
         ])->assertRedirect();
 
         $variant->refresh();
-        $this->assertSame(1, $variant->stock);
-        $this->assertSame('a3@mail.com:p3', $variant->delivery_content);
+        $this->assertSame(0, $variant->stock);
+        $this->assertSame('', $variant->delivery_content);
 
         $order2 = Order::latest('id')->first();
-        $this->assertSame('a2@mail.com:p2', $order2->items()->first()->delivery_content);
+        $this->assertSame("Email: c2@mail.com\nPass: p2", $order2->items()->first()->delivery_content);
 
-        // Expire order 1 -> restores stock to 2 and puts a1 back
+        // Expire order 1 -> restores stock to 1 and puts block 1 back
         $order1->update(['expired_at' => now()->subMinute()]);
         $this->artisan('orders:expire')->assertSuccessful();
 
         $variant->refresh();
-        $this->assertSame(2, $variant->stock);
-        $this->assertSame("a1@mail.com:p1\na3@mail.com:p3", $variant->delivery_content);
+        $this->assertSame(1, $variant->stock);
+        $this->assertSame("Email: c1@mail.com\nPass: p1\n===", $variant->delivery_content);
     }
 
-    public function test_shared_link_and_single_account_are_not_deleted_on_checkout_or_duplicated_on_expire(): void
+    public function test_multiline_account_card_without_delimiter_stays_intact_on_checkout_and_expire(): void
     {
         $product = Product::create([
-            'name' => 'Canva Pro',
-            'slug' => 'canva-pro',
+            'name' => 'Alight Motion',
+            'slug' => 'alight-motion',
             'is_active' => true,
         ]);
 
+        $card = "ALIGHTMOTION PRIVATE 1 TAHUN\nGaransi 6 bulan\nEmail: am@mail.com\nPassword: secret";
+
         $variant = ProductVariant::create([
             'product_id' => $product->id,
-            'name' => 'Invite',
-            'price' => 10000,
-            'stock' => 5,
-            'delivery_type' => 'link',
-            'delivery_content' => 'https://canva.com/invite/xyz',
+            'name' => '1 Tahun',
+            'price' => 15000,
+            'stock' => 2,
+            'delivery_type' => 'account',
+            'delivery_content' => $card,
             'is_active' => true,
         ]);
 
@@ -94,52 +94,21 @@ class StockContentTest extends TestCase
         ])->assertRedirect();
 
         $variant->refresh();
-        $this->assertSame(4, $variant->stock);
-        $this->assertSame('https://canva.com/invite/xyz', $variant->delivery_content);
+        $this->assertSame(1, $variant->stock);
+        $this->assertSame($card, $variant->delivery_content);
 
         $order = Order::latest('id')->first();
+        $this->assertSame($card, $order->items()->first()->delivery_content);
+
         $order->update(['expired_at' => now()->subMinute()]);
         $this->artisan('orders:expire')->assertSuccessful();
 
         $variant->refresh();
-        $this->assertSame(5, $variant->stock);
-        $this->assertSame('https://canva.com/invite/xyz', $variant->delivery_content);
+        $this->assertSame(2, $variant->stock);
+        $this->assertSame($card, $variant->delivery_content);
     }
 
-    public function test_delimiter_multiline_blocks_preserve_block_integrity(): void
-    {
-        $product = Product::create([
-            'name' => 'CapCut Private',
-            'slug' => 'capcut-private',
-            'is_active' => true,
-        ]);
-
-        $variant = ProductVariant::create([
-            'product_id' => $product->id,
-            'name' => '7 Hari',
-            'price' => 15000,
-            'stock' => 2,
-            'delivery_type' => 'account',
-            'delivery_content' => "Email: c1@mail.com\nPass: p1\n===\nEmail: c2@mail.com\nPass: p2",
-            'is_active' => true,
-        ]);
-
-        $this->post('/checkout', [
-            'product_id' => $product->id,
-            'variant_id' => $variant->id,
-            'phone' => '08133333333',
-        ])->assertRedirect();
-
-        $variant->refresh();
-        $this->assertSame(1, $variant->stock);
-        // Trailing === keeps multi-line block intact for bot sync
-        $this->assertSame("Email: c2@mail.com\nPass: p2\n===", $variant->delivery_content);
-
-        $order = Order::latest('id')->first();
-        $this->assertSame("Email: c1@mail.com\nPass: p1", $order->items()->first()->delivery_content);
-    }
-
-    public function test_bot_deduct_and_restore_sync_content_lines(): void
+    public function test_bot_deduct_and_restore_sync_delimiter_blocks(): void
     {
         config(['bot.sync_token' => 'test-token']);
 
@@ -155,11 +124,11 @@ class StockContentTest extends TestCase
             'price' => 20000,
             'stock' => 2,
             'delivery_type' => 'account',
-            'delivery_content' => "s1@mail.com:p1\ns2@mail.com:p2",
+            'delivery_content' => "s1@mail.com:p1\n===\ns2@mail.com:p2",
             'is_active' => true,
         ]);
 
-        // Bot deducts 1 -> gets s1, web retains s2
+        // Bot deducts 1 -> gets s1, web retains s2 with ===
         $this->postJson('/api/bot/stock/deduct', [
             'variant_id' => $variant->id,
             'qty' => 1,
@@ -170,9 +139,9 @@ class StockContentTest extends TestCase
             ->assertJsonPath('consumed', 's1@mail.com:p1');
 
         $variant->refresh();
-        $this->assertSame('s2@mail.com:p2', $variant->delivery_content);
+        $this->assertSame("s2@mail.com:p2\n===", $variant->delivery_content);
 
-        // Bot restores s1 -> back to 2 lines
+        // Bot restores s1 -> back to 2 blocks
         $this->postJson('/api/bot/stock/restore', [
             'variant_id' => $variant->id,
             'qty' => 1,
@@ -183,6 +152,6 @@ class StockContentTest extends TestCase
             ->assertJsonPath('stock', 2);
 
         $variant->refresh();
-        $this->assertSame("s1@mail.com:p1\ns2@mail.com:p2", $variant->delivery_content);
+        $this->assertSame("s1@mail.com:p1\n===\ns2@mail.com:p2", $variant->delivery_content);
     }
 }
